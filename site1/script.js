@@ -1318,23 +1318,38 @@ function setupNoteEditor(card, date) {
   noteEditor.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
 }
 
-function fetchNote(card, date) {
+function fetchNote(card, date, retryCount = 0) {
+  if (!card || !card.isConnected) return;
+
+  if (card._fetchTimer) {
+    clearTimeout(card._fetchTimer);
+    card._fetchTimer = null;
+  }
+
   const noteContent = card.querySelector('.note-content');
   const frontFace = card.querySelector('.day');
 
-  if (!state.username) {
+  const isFirebaseReady = Boolean(
+    window.firebaseRef && window.firebaseDB && window.firebaseGet
+  );
+
+  if (!state.username || !isFirebaseReady) {
     noteContent.textContent = 'Loading...';
-    setTimeout(() => { if (state.username) fetchNote(card, date); }, 500);
+    if (retryCount < 20) {
+      card._fetchTimer = setTimeout(() => fetchNote(card, date, retryCount + 1), 500);
+    } else {
+      noteContent.textContent = `${date}\nClick to edit note`;
+    }
     return;
   }
 
-  if (!window.firebaseRef || !window.firebaseDB || !window.firebaseGet) {
-    noteContent.textContent = `${date}\nClick to edit note`;
-    return;
-  }
+  const reqId = (card._fetchReqId || 0) + 1;
+  card._fetchReqId = reqId;
+  const requestedUser = state.username;
 
-  window.firebaseGet(window.firebaseRef(window.firebaseDB, `Notes/${date}-${state.username}`))
+  window.firebaseGet(window.firebaseRef(window.firebaseDB, `Notes/${date}-${requestedUser}`))
     .then((snapshot) => {
+      if (!card.isConnected || card._fetchReqId !== reqId) return;
       const content = snapshot?.exists() ? snapshot.val()?.Content?.trim() : '';
       if (content) {
         noteContent.textContent = snapshot.val().Content;
@@ -1351,9 +1366,16 @@ function fetchNote(card, date) {
       }
     })
     .catch((err) => {
+      if (!card.isConnected || card._fetchReqId !== reqId) return;
       console.error(`Error fetching note for ${date}:`, err);
       noteContent.textContent = `${date}\nClick to edit note`;
     });
+}
+
+function refreshAllNotes() {
+  document.querySelectorAll('#calendar .card[data-date]').forEach((card) => {
+    fetchNote(card, card.dataset.date);
+  });
 }
 
 function smoothInfiniteScrollNoteContent(noteContent, scrollSpeed = 100) {
@@ -1528,6 +1550,7 @@ function createCalendar(targetYear, targetMonth) {
     const date = `${targetYear}-${targetMonth}-${d}`;
     const card = document.createElement('div');
     card.className = 'card';
+    card.dataset.date = date;
     card.innerHTML = `
       <div class="inner-card">
         <div class="card-face day">${d}\n</div>
@@ -1797,6 +1820,7 @@ function fetchWeatherForecast() {
     state.targetName = foundName;
     state.username = foundName;
     state.selectedStaff = foundName;
+    refreshAllNotes();
 
     let attempts = 0;
     const poll = () => {
@@ -1827,6 +1851,7 @@ function fetchWeatherForecast() {
       scrollToMeBtn.addEventListener('click', () => {
         const nameToUse = resolveName(resolveUserEmail()) || state.targetName || state.username || CONFIG.DEFAULT_STAFF;
         state.targetName = state.username = state.selectedStaff = nameToUse;
+        refreshAllNotes();
         window.nameWheelPicker?.setValue(nameToUse, true);
         highlightSelectedName(nameToUse);
       });
