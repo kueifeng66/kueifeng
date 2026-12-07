@@ -32,7 +32,8 @@ const STAFF_NAMES = [
   '詹文欽', '黃榮國', '范振宇', '王金誠', '許敦智', '劉暐丞', '彭偉慎',
   '王瑞發', '黃金暄', '張日曜', '秦桔萬', '邱冠霖', '孫景泰', '官郁庭',
   '方振彬', '陳信憲', '林森發', '劉錦郎', '張哲維', '余金原', '陳志偉',
-  '黃經洲', '許世勳', '洪柜峰', '周育稔', '林宏儒', '羅應順', '呂明峯',
+  '黃經洲', '許世勳', '洪柜峰', '周育稔', '林宏儒', '羅應順', '呂明峯', 
+  '通設台', '助航台', '雷達台', '系統台',
 ];
 
 const dutySchedule = window.dutySchedule || {};
@@ -42,7 +43,7 @@ const EMAIL_NAME_MAP = {
   'kueifeng.eo94g@g2.nctu.edu.tw': '洪柜峰',
   'shinchir46@gmail.com': '洪柜峰',
   'qqcats0901@mail.post.gov.tw': '洪柜峰',
-  'tas@gmail.com':"",
+  'tas@gmail.com':"系統台",
   'test@gmail.com': '林森發',
   'jeremycks@gmail.com': '劉錦郎',
   'chinjiewan@anws.gov.tw': '秦桔萬',
