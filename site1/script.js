@@ -89,6 +89,7 @@ const state = {
   selectedStaff: null,
   userID: urlParams.get('userID'),
   weatherData: {},
+  activeTooltipDate: null,
   isMusicPlaying: false,
   lastTouchTime: 0,
   lastTrailTime: 0,
@@ -103,6 +104,8 @@ const dom = {
   audioToggleState: document.getElementById('audioToggleState'),
   audioIconOff: document.getElementById('audioIconOff'),
   audioIconOn: document.getElementById('audioIconOn'),
+  toastRegion: document.getElementById('toastRegion'),
+  srAnnouncement: document.getElementById('srAnnouncement'),
   body: document.body,
   defaultTitle: document.title,
 };
@@ -474,6 +477,13 @@ async function toggleMusic() {
       console.log(e);
       state.isMusicPlaying = false;
       syncAudioButton(false);
+      optimisticToast.show({
+        key: 'audio-error',
+        variant: 'error',
+        message: 'Audio playback unavailable',
+        subtext: 'Reverted music toggle to Off',
+        duration: 3200,
+      });
     }
   } else {
     syncAudioButton(false);
@@ -941,6 +951,7 @@ function positionTooltip() {
 
 function showTooltip(date) {
   if (!dom.tooltip || !date || date === '999') return;
+  state.activeTooltipDate = date;
   const [, m, d] = date.split('-');
   const dutyInfo = colorizeDuty(dutySchedule[date] || 'None');
   const weather = state.weatherData[date];
@@ -959,6 +970,7 @@ function showTooltip(date) {
 }
 
 function hideTooltip() {
+  state.activeTooltipDate = null;
   if (dom.tooltip) dom.tooltip.style.display = 'none';
   document.title = dom.defaultTitle;
 }
@@ -1118,13 +1130,843 @@ function createHeaderCell(y, m, d) {
 }
 
 // ============================================================================
-// 7. CALENDAR GRID, NOTES & CARD INTERACTIONS
+// 7. OPTIMISTIC UI ENGINE (TOASTS, LOCAL CACHE, ROLLBACK, UNDO & OFFLINE SYNC)
+// ============================================================================
+
+const STORAGE_KEYS = {
+  NOTES_CACHE: 'dutyCalendar_notesCache_v1',
+  PENDING_OPS: 'dutyCalendar_pendingOps_v1',
+  WEATHER_CACHE: 'dutyCalendar_weatherCache_v1',
+};
+
+const OPTIMISTIC_CONFIG = {
+  UNDO_WINDOW_MS: 4500,
+  FIREBASE_WAIT_MS: 5000,
+  WRITE_TIMEOUT_MS: 10_000,
+  WEATHER_CACHE_MAX_AGE_MS: 12 * 60 * 60 * 1000,
+  CONFIRMED_FLASH_MS: 1400,
+};
+
+function safeReadStorage(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function safeWriteStorage(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (_) {}
+}
+
+function formatShortDate(date) {
+  const parts = String(date || '').split('-');
+  return parts.length === 3 ? `${parts[1]}/${parts[2]}` : String(date || '');
+}
+
+function announceForScreenReader(text, hasActions = false) {
+  if (!text) return;
+  const announcement = hasActions ? `${text}. Actions available.` : text;
+  if (typeof document.ariaNotify === 'function') {
+    try {
+      document.ariaNotify(announcement);
+      return;
+    } catch (_) {}
+  }
+  if (dom.srAnnouncement) {
+    dom.srAnnouncement.textContent = '';
+    requestAnimationFrame(() => {
+      if (dom.srAnnouncement) dom.srAnnouncement.textContent = announcement;
+    });
+  }
+}
+
+const optimisticToast = (() => {
+  const activeByKey = new Map();
+  const stackOrder = [];
+  let seq = 0;
+
+  const isPopoverOpen = (el) => {
+    try {
+      return el.matches(':popover-open');
+    } catch (_) {
+      return el.classList.contains(':popover-open');
+    }
+  };
+
+  const showTopLayer = (el) => {
+    if (typeof el.showPopover === 'function') {
+      try {
+        if (!isPopoverOpen(el)) el.showPopover();
+        return;
+      } catch (_) {}
+    }
+    el.classList.add(':popover-open');
+  };
+
+  const hideTopLayer = (el) => {
+    if (typeof el.hidePopover === 'function') {
+      try {
+        if (isPopoverOpen(el)) el.hidePopover();
+        return;
+      } catch (_) {}
+    }
+    el.classList.remove(':popover-open');
+  };
+
+  const layoutStack = () => {
+    let topPx = 14;
+    for (const entry of stackOrder) {
+      entry.el.style.setProperty('--toast-top', `${topPx}px`);
+      const h = entry.el.getBoundingClientRect().height || 48;
+      topPx += h + 10;
+    }
+  };
+
+  window.addEventListener('resize', layoutStack);
+
+  const clearTimer = (entry) => {
+    if (entry.timerId) {
+      clearTimeout(entry.timerId);
+      entry.timerId = null;
+    }
+  };
+
+  const scheduleAutoDismiss = (entry) => {
+    clearTimer(entry);
+    if (!entry.duration || entry.duration <= 0) return;
+    if (entry.isPaused) return;
+    entry.timerId = setTimeout(() => {
+      dismiss(entry.key, { reason: 'timeout' });
+    }, entry.duration);
+  };
+
+  const cleanupEntry = (entry, reason) => {
+    clearTimer(entry);
+    const idx = stackOrder.indexOf(entry);
+    if (idx !== -1) stackOrder.splice(idx, 1);
+    if (activeByKey.get(entry.key) === entry) activeByKey.delete(entry.key);
+
+    if (reason === 'manual' && entry.hadFocusOnDismiss) {
+      const nextEntry = stackOrder[Math.min(idx, stackOrder.length - 1)];
+      const nextTarget =
+        nextEntry?.el.querySelector('.toast-action-btn, .toast-close-btn') || entry.returnFocusTo;
+      if (nextTarget && typeof nextTarget.focus === 'function' && nextTarget.isConnected) {
+        nextTarget.focus();
+      }
+    }
+
+    const onDismiss = entry.onDismiss;
+    entry.onDismiss = null;
+    if (onDismiss) onDismiss(reason);
+
+    setTimeout(() => {
+      if (entry.el.isConnected) entry.el.remove();
+    }, 260);
+    requestAnimationFrame(layoutStack);
+  };
+
+  const dismiss = (key, { reason = 'programmatic' } = {}) => {
+    const entry = activeByKey.get(key);
+    if (!entry || entry.closing) return;
+    entry.closing = true;
+    entry.el.dataset.closing = 'true';
+    entry.hadFocusOnDismiss = entry.el.contains(document.activeElement);
+    hideTopLayer(entry.el);
+    cleanupEntry(entry, reason);
+  };
+
+  const renderEntryContent = (entry, opts) => {
+    const {
+      variant = 'info',
+      message = '',
+      subtext = '',
+      actionLabel = '',
+      onAction = null,
+      duration = 0,
+      onDismiss = null,
+    } = opts;
+
+    entry.duration = duration;
+    entry.onDismiss = onDismiss;
+    entry.el.dataset.variant = variant;
+
+    const msgEl = entry.el.querySelector('.toast-message');
+    const subEl = entry.el.querySelector('.toast-subtext');
+    const actionsEl = entry.el.querySelector('.toast-actions');
+
+    msgEl.textContent = message;
+    if (subtext) {
+      subEl.textContent = subtext;
+      subEl.hidden = false;
+    } else {
+      subEl.textContent = '';
+      subEl.hidden = true;
+    }
+
+    const existingActionBtn = actionsEl.querySelector('.toast-action-btn');
+    if (existingActionBtn) existingActionBtn.remove();
+
+    if (actionLabel && typeof onAction === 'function') {
+      const actionBtn = document.createElement('button');
+      actionBtn.type = 'button';
+      actionBtn.className = 'toast-action-btn';
+      actionBtn.textContent = actionLabel;
+      actionBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const cb = onAction;
+        entry.onDismiss = null; // Action consumed; don't trigger dismiss side-effect
+        dismiss(entry.key, { reason: 'action' });
+        cb();
+      });
+      actionsEl.insertBefore(actionBtn, actionsEl.firstChild);
+    }
+
+    const visibleAnnouncement = subtext ? `${message}. ${subtext}` : message;
+    announceForScreenReader(visibleAnnouncement, Boolean(actionLabel && onAction));
+    scheduleAutoDismiss(entry);
+    requestAnimationFrame(layoutStack);
+  };
+
+  const show = (opts) => {
+    if (!dom.toastRegion) return;
+    const key = opts.key || `toast-${++seq}`;
+    const existing = activeByKey.get(key);
+    if (existing && !existing.closing) {
+      renderEntryContent(existing, opts);
+      showTopLayer(existing.el);
+      return key;
+    }
+
+    const toastId = `optimistic-toast-${++seq}`;
+    const el = document.createElement('div');
+    el.id = toastId;
+    el.className = 'optimistic-toast';
+    el.setAttribute('popover', 'manual');
+
+    el.innerHTML = `
+      <span class="toast-indicator" aria-hidden="true"></span>
+      <div class="toast-body">
+        <span class="toast-message"></span>
+        <span class="toast-subtext" hidden></span>
+      </div>
+      <div class="toast-actions">
+        <button type="button" class="toast-close-btn" popovertarget="${toastId}" popovertargetaction="hide" aria-label="Dismiss notification">✕</button>
+      </div>
+    `;
+
+    const entry = {
+      key,
+      el,
+      timerId: null,
+      duration: 0,
+      isPaused: false,
+      closing: false,
+      onDismiss: null,
+      hadFocusOnDismiss: false,
+      returnFocusTo: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
+
+    const pause = () => {
+      entry.isPaused = true;
+      clearTimer(entry);
+    };
+
+    const resume = () => {
+      if (el.matches(':hover') || el.contains(document.activeElement)) return;
+      entry.isPaused = false;
+      scheduleAutoDismiss(entry);
+    };
+
+    el.addEventListener('mouseenter', pause);
+    el.addEventListener('mouseleave', resume);
+    el.addEventListener('focusin', pause);
+    el.addEventListener('focusout', () => setTimeout(resume, 0));
+
+    const closeBtn = el.querySelector('.toast-close-btn');
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!entry.closing) dismiss(key, { reason: 'manual' });
+    });
+
+    el.addEventListener('toggle', (e) => {
+      if (e.newState === 'closed' && !entry.closing) {
+        entry.closing = true;
+        cleanupEntry(entry, 'manual');
+      } else if (e.newState === 'open') {
+        requestAnimationFrame(layoutStack);
+      }
+    });
+
+    dom.toastRegion.appendChild(el);
+    activeByKey.set(key, entry);
+    stackOrder.push(entry);
+
+    renderEntryContent(entry, opts);
+    showTopLayer(el);
+    requestAnimationFrame(layoutStack);
+    return key;
+  };
+
+  return { show, dismiss };
+})();
+
+const optimisticNotes = (() => {
+  const cache = safeReadStorage(STORAGE_KEYS.NOTES_CACHE, {});
+  const pendingOps = safeReadStorage(STORAGE_KEYS.PENDING_OPS, {});
+  const versions = new Map();
+  const cardMeta = new Map();
+  const deleteTimers = new Map();
+  const confirmedTimers = new Map();
+
+  const makeKey = (owner, date) => `${owner}::${date}`;
+
+  const getOwner = () => state.username || state.targetName || CONFIG.DEFAULT_STAFF;
+
+  const getCached = (owner, date) => {
+    const entry = cache[owner]?.[date];
+    return entry ? entry.content : undefined;
+  };
+
+  const setCached = (owner, date, content) => {
+    if (!cache[owner]) cache[owner] = {};
+    cache[owner][date] = { content: content || '', updatedAt: Date.now() };
+    safeWriteStorage(STORAGE_KEYS.NOTES_CACHE, cache);
+  };
+
+  const savePendingOps = () => {
+    safeWriteStorage(STORAGE_KEYS.PENDING_OPS, pendingOps);
+  };
+
+  const bumpVersion = (key) => {
+    const next = (versions.get(key) || 0) + 1;
+    versions.set(key, next);
+    return next;
+  };
+
+  const getVersion = (key) => versions.get(key) || 0;
+
+  const findCardByDate = (date) =>
+    document.querySelector(`#calendar .card[data-date="${date}"]`);
+
+  const ensureSyncBar = (card) => {
+    const backFace = card?.querySelector('.back');
+    if (!backFace) return null;
+    let bar = backFace.querySelector('.note-sync-bar');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'note-sync-bar';
+      bar.innerHTML = `
+        <span class="note-sync-label">
+          <span class="note-sync-dot" aria-hidden="true"></span>
+          <span class="note-sync-text"></span>
+        </span>
+        <span class="note-sync-actions"></span>
+      `;
+      const noteContent = backFace.querySelector('.note-content');
+      noteContent ? backFace.insertBefore(bar, noteContent) : backFace.prepend(bar);
+    }
+    return bar;
+  };
+
+  const renderCard = (card, date, content, meta = null) => {
+    if (!card || !card.isConnected) return;
+    const frontFace = card.querySelector('.day');
+    const noteContent = card.querySelector('.note-content');
+    const noteEditor = card.querySelector('.note-editor');
+    const isEditing = noteEditor && noteEditor.style.display === 'flex';
+
+    const trimmed = (content || '').trim();
+    const hasNote = trimmed.length > 0;
+
+    if (!isEditing && noteContent) {
+      noteContent.textContent = hasNote ? content : `${date}\nClick to edit note`;
+    }
+
+    const syncState = meta?.state || 'idle';
+    card.dataset.syncState = syncState;
+
+    if (frontFace) {
+      let dot = frontFace.querySelector('.note-dot');
+      if (hasNote || syncState === 'syncing' || syncState === 'queued' || syncState === 'error') {
+        if (hasNote) frontFace.dataset.hasNote = 'true';
+        else delete frontFace.dataset.hasNote;
+
+        if (!dot && (hasNote || syncState === 'syncing' || syncState === 'queued' || syncState === 'error')) {
+          dot = document.createElement('span');
+          dot.className = 'note-dot';
+          frontFace.appendChild(dot);
+        }
+        if (dot) {
+          dot.classList.toggle('is-syncing', syncState === 'syncing');
+          dot.classList.toggle('is-queued', syncState === 'queued');
+          dot.classList.toggle('is-confirmed', syncState === 'synced');
+          dot.classList.toggle('is-error', syncState === 'error');
+        }
+      } else {
+        delete frontFace.dataset.hasNote;
+        dot?.remove();
+      }
+    }
+
+    const bar = ensureSyncBar(card);
+    if (bar) {
+      const textEl = bar.querySelector('.note-sync-text');
+      const actionsEl = bar.querySelector('.note-sync-actions');
+      actionsEl.innerHTML = '';
+
+      if (syncState !== 'idle' && meta?.label) {
+        bar.dataset.state = syncState;
+        textEl.textContent = meta.label;
+        bar.classList.add('is-visible');
+
+        if (meta.actionLabel && typeof meta.onAction === 'function') {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'note-sync-action';
+          btn.textContent = meta.actionLabel;
+          const handleAction = (e) => {
+            if (e.type === 'touchend') e.preventDefault();
+            e.stopPropagation();
+            meta.onAction();
+          };
+          btn.addEventListener('click', handleAction);
+          btn.addEventListener('touchend', handleAction);
+          actionsEl.appendChild(btn);
+        }
+      } else {
+        bar.classList.remove('is-visible');
+        bar.removeAttribute('data-state');
+        textEl.textContent = '';
+      }
+    }
+  };
+
+  const setMetaAndRender = (owner, date, content, meta) => {
+    const key = makeKey(owner, date);
+    if (meta && meta.state && meta.state !== 'idle') {
+      cardMeta.set(key, meta);
+    } else {
+      cardMeta.delete(key);
+    }
+    if (owner === getOwner()) {
+      const card = findCardByDate(date);
+      if (card) renderCard(card, date, content, meta);
+    }
+  };
+
+  const isFirebaseReady = () =>
+    Boolean(window.firebaseDB && window.firebaseRef && window.firebaseSet && window.firebaseGet);
+
+  const waitForFirebase = (timeoutMs = OPTIMISTIC_CONFIG.FIREBASE_WAIT_MS) => {
+    if (isFirebaseReady()) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener('firebase-ready', onReady);
+        clearTimeout(timer);
+        clearInterval(poller);
+        resolve(ok);
+      };
+      const onReady = () => done(true);
+      window.addEventListener('firebase-ready', onReady, { once: true });
+      const poller = setInterval(() => {
+        if (isFirebaseReady()) done(true);
+      }, 150);
+      const timer = setTimeout(() => done(isFirebaseReady()), timeoutMs);
+    });
+  };
+
+  const persistToFirebase = async (owner, date, content) => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const offlineErr = new Error('Offline');
+      offlineErr.code = 'OFFLINE';
+      throw offlineErr;
+    }
+
+    const ready = await waitForFirebase();
+    if (!ready) {
+      throw new Error('Database connection not ready');
+    }
+
+    const writePromise = window.firebaseSet(
+      window.firebaseRef(window.firebaseDB, `Notes/${date}-${owner}`),
+      {
+        Name: owner,
+        Date: date,
+        Content: content || '',
+        Timestamp: new Date().toISOString(),
+      }
+    );
+
+    const timeoutPromise = new Promise((_, reject) => {
+      setTimeout(() => {
+        const err = new Error('Request timed out');
+        err.code = 'TIMEOUT';
+        reject(err);
+      }, OPTIMISTIC_CONFIG.WRITE_TIMEOUT_MS);
+    });
+
+    await Promise.race([writePromise, timeoutPromise]);
+  };
+
+  const cancelPendingDelete = (key) => {
+    const pending = deleteTimers.get(key);
+    if (pending) {
+      clearTimeout(pending.timerId);
+      deleteTimers.delete(key);
+    }
+  };
+
+  const clearConfirmedTimer = (key) => {
+    const t = confirmedTimers.get(key);
+    if (t) {
+      clearTimeout(t);
+      confirmedTimers.delete(key);
+    }
+  };
+
+  const save = (card, date, nextText, options = {}) => {
+    const owner = options.owner || getOwner();
+    const key = makeKey(owner, date);
+    const shortDate = formatShortDate(date);
+    const normalizedNext = nextText || '';
+
+    cancelPendingDelete(key);
+    clearConfirmedTimer(key);
+
+    const previousContent =
+      options.previousContent !== undefined
+        ? options.previousContent
+        : getCached(owner, date) || '';
+
+    const mutationVersion = bumpVersion(key);
+
+    // 1. Apply optimistic update synchronously (0ms UI latency)
+    setCached(owner, date, normalizedNext);
+    pendingOps[key] = {
+      owner,
+      date,
+      content: normalizedNext,
+      previousContent,
+      createdAt: Date.now(),
+    };
+    savePendingOps();
+
+    setMetaAndRender(owner, date, normalizedNext, {
+      state: 'syncing',
+      label: normalizedNext.trim() ? 'Syncing…' : 'Removing…',
+    });
+
+    if (!options.silentToast) {
+      optimisticToast.show({
+        key: `note:${key}`,
+        variant: 'syncing',
+        message: normalizedNext.trim()
+          ? `Saving note (${shortDate})…`
+          : `Removing note (${shortDate})…`,
+        duration: 0,
+      });
+    }
+
+    // 2. Persist in background & reconcile or rollback
+    return persistToFirebase(owner, date, normalizedNext)
+      .then(() => {
+        if (getVersion(key) !== mutationVersion) return;
+
+        delete pendingOps[key];
+        savePendingOps();
+
+        const isDeleting = !normalizedNext.trim();
+        if (isDeleting) {
+          setMetaAndRender(owner, date, '', { state: 'idle' });
+        } else {
+          setMetaAndRender(owner, date, normalizedNext, {
+            state: 'synced',
+            label: 'Saved',
+          });
+          confirmedTimers.set(
+            key,
+            setTimeout(() => {
+              if (getVersion(key) === mutationVersion) {
+                setMetaAndRender(owner, date, normalizedNext, { state: 'idle' });
+              }
+            }, OPTIMISTIC_CONFIG.CONFIRMED_FLASH_MS)
+          );
+        }
+
+        if (!options.silentToast) {
+          optimisticToast.show({
+            key: `note:${key}`,
+            variant: 'success',
+            message: isDeleting
+              ? `Note deleted (${shortDate})`
+              : `Note saved (${shortDate})`,
+            duration: 2400,
+          });
+        }
+      })
+      .catch((err) => {
+        if (getVersion(key) !== mutationVersion) return;
+
+        if (err?.code === 'OFFLINE') {
+          // Offline-first optimistic state: keep local change queued for auto-sync
+          const retryOp = () => save(findCardByDate(date), date, normalizedNext, { owner, previousContent });
+          setMetaAndRender(owner, date, normalizedNext, {
+            state: 'queued',
+            label: 'Offline • Queued',
+            actionLabel: 'Sync',
+            onAction: retryOp,
+          });
+          if (!options.silentToast) {
+            optimisticToast.show({
+              key: `note:${key}`,
+              variant: 'queued',
+              message: `Saved locally (${shortDate})`,
+              subtext: 'Offline — will sync automatically when online',
+              actionLabel: 'Retry',
+              onAction: retryOp,
+              duration: 5000,
+            });
+          }
+          return;
+        }
+
+        // Server error / permission error / timeout -> Roll back optimistic state!
+        console.error('Optimistic note sync failed, rolling back:', err);
+        delete pendingOps[key];
+        savePendingOps();
+        setCached(owner, date, previousContent);
+
+        const retryOp = () => save(findCardByDate(date), date, normalizedNext, { owner, previousContent });
+        setMetaAndRender(owner, date, previousContent, {
+          state: 'error',
+          label: 'Sync failed • Reverted',
+          actionLabel: 'Retry',
+          onAction: retryOp,
+        });
+
+        optimisticToast.show({
+          key: `note:${key}`,
+          variant: 'error',
+          message: `Couldn't save note (${shortDate})`,
+          subtext: 'Reverted to previous version',
+          actionLabel: 'Retry',
+          onAction: retryOp,
+          duration: 0,
+        });
+      });
+  };
+
+  const removeWithUndo = (card, date) => {
+    const owner = getOwner();
+    const key = makeKey(owner, date);
+    const shortDate = formatShortDate(date);
+
+    const currentCached = getCached(owner, date);
+    const domText = card?.querySelector('.note-content')?.textContent || '';
+    const isDomPlaceholder = !domText.trim() || domText === `${date}\nClick to edit note`;
+    const previousContent =
+      currentCached !== undefined ? currentCached : isDomPlaceholder ? '' : domText;
+
+    if (!previousContent.trim()) {
+      return;
+    }
+
+    cancelPendingDelete(key);
+    clearConfirmedTimer(key);
+    const mutationVersion = bumpVersion(key);
+
+    // 1. Optimistically clear note immediately (no blocking confirm() dialog)
+    setCached(owner, date, '');
+
+    const undoDelete = () => {
+      cancelPendingDelete(key);
+      if (getVersion(key) !== mutationVersion) return;
+      bumpVersion(key);
+      setCached(owner, date, previousContent);
+      setMetaAndRender(owner, date, previousContent, { state: 'idle' });
+      optimisticToast.show({
+        key: `note:${key}`,
+        variant: 'success',
+        message: `Note restored (${shortDate})`,
+        duration: 2200,
+      });
+    };
+
+    const commitDelete = () => {
+      cancelPendingDelete(key);
+      if (getVersion(key) !== mutationVersion) return;
+      save(findCardByDate(date), date, '', {
+        owner,
+        previousContent,
+        silentToast: true,
+      });
+    };
+
+    setMetaAndRender(owner, date, '', {
+      state: 'deleted',
+      label: 'Note deleted',
+      actionLabel: 'Undo',
+      onAction: undoDelete,
+    });
+
+    if (dom.toastRegion) {
+      deleteTimers.set(key, { timerId: null, owner, date, previousContent, commit: commitDelete });
+      optimisticToast.show({
+        key: `note:${key}`,
+        variant: 'info',
+        message: `Note deleted (${shortDate})`,
+        subtext: 'You can undo before it syncs',
+        actionLabel: 'Undo',
+        onAction: undoDelete,
+        duration: OPTIMISTIC_CONFIG.UNDO_WINDOW_MS,
+        onDismiss: (reason) => {
+          if (reason === 'timeout' || reason === 'manual') {
+            commitDelete();
+          }
+        },
+      });
+    } else {
+      const timerId = setTimeout(commitDelete, OPTIMISTIC_CONFIG.UNDO_WINDOW_MS);
+      deleteTimers.set(key, { timerId, owner, date, previousContent, commit: commitDelete });
+    }
+  };
+
+  const hydrateAndRevalidate = (card, date) => {
+    if (!card || !card.isConnected) return;
+    const owner = getOwner();
+    const key = makeKey(owner, date);
+
+    // 1. Instant 0ms hydration from pending op / active meta / local cache
+    const pending = pendingOps[key];
+    const activeMeta = cardMeta.get(key);
+    const cached = getCached(owner, date);
+
+    if (pending) {
+      const retryOp = () => save(findCardByDate(date), date, pending.content, {
+        owner: pending.owner,
+        previousContent: pending.previousContent,
+      });
+      renderCard(card, date, pending.content, activeMeta || {
+        state: 'queued',
+        label: 'Pending sync',
+        actionLabel: 'Sync',
+        onAction: retryOp,
+      });
+    } else if (cached !== undefined) {
+      renderCard(card, date, cached, activeMeta || { state: 'idle' });
+    } else {
+      renderCard(card, date, '', activeMeta || { state: 'idle' });
+    }
+
+    // 2. Background revalidation (stale-while-revalidate) with stale-read guard
+    const reqId = (card._fetchReqId || 0) + 1;
+    card._fetchReqId = reqId;
+    const startVersion = getVersion(key);
+
+    waitForFirebase().then((ready) => {
+      if (!ready || !card.isConnected || card._fetchReqId !== reqId) return;
+      if (pendingOps[key] || deleteTimers.has(key) || getVersion(key) !== startVersion) return;
+
+      window.firebaseGet(window.firebaseRef(window.firebaseDB, `Notes/${date}-${owner}`))
+        .then((snapshot) => {
+          if (!card.isConnected || card._fetchReqId !== reqId) return;
+          if (pendingOps[key] || deleteTimers.has(key) || getVersion(key) !== startVersion) return;
+
+          const serverContent = snapshot?.exists() ? snapshot.val()?.Content || '' : '';
+          const trimmed = serverContent.trim();
+          const finalContent = trimmed ? serverContent : '';
+
+          const prevCached = getCached(owner, date);
+          setCached(owner, date, finalContent);
+
+          if (prevCached !== finalContent || !cardMeta.has(key)) {
+            renderCard(card, date, finalContent, cardMeta.get(key) || { state: 'idle' });
+          }
+        })
+        .catch((err) => {
+          if (!card.isConnected || card._fetchReqId !== reqId) return;
+          console.error(`Error fetching note for ${date}:`, err);
+        });
+    });
+  };
+
+  const flushPendingQueue = async () => {
+    const keys = Object.keys(pendingOps);
+    if (!keys.length) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+    const ready = await waitForFirebase();
+    if (!ready) return;
+
+    let syncedCount = 0;
+    for (const key of keys) {
+      const op = pendingOps[key];
+      if (!op) continue;
+      await save(findCardByDate(op.date), op.date, op.content, {
+        owner: op.owner,
+        previousContent: op.previousContent,
+        silentToast: true,
+      });
+      if (!pendingOps[key]) {
+        optimisticToast.dismiss(`note:${key}`);
+        syncedCount++;
+      }
+    }
+
+    if (syncedCount > 0) {
+      optimisticToast.show({
+        key: 'offline-sync-flush',
+        variant: 'success',
+        message: `Synced ${syncedCount} offline ${syncedCount === 1 ? 'change' : 'changes'}`,
+        duration: 2800,
+      });
+    }
+  };
+
+  window.addEventListener('online', () => {
+    flushPendingQueue();
+  });
+
+  window.addEventListener('offline', () => {
+    optimisticToast.show({
+      key: 'network-status',
+      variant: 'queued',
+      message: 'You are offline',
+      subtext: 'Edits will save locally and sync automatically',
+      duration: 4000,
+    });
+  });
+
+  window.addEventListener('firebase-ready', () => {
+    flushPendingQueue();
+  });
+
+  return {
+    getOwner,
+    save,
+    removeWithUndo,
+    hydrateAndRevalidate,
+    flushPendingQueue,
+    getPendingCount: () => Object.keys(pendingOps).length,
+  };
+})();
+
+// ============================================================================
+// 8. CALENDAR GRID, NOTES & CARD INTERACTIONS
 // ============================================================================
 
 function ensureNoteDot(card) {
   const frontFace = card?.querySelector('.day');
   if (!frontFace) return;
 
+  const syncState = card.dataset.syncState || 'idle';
   const contentText = card.querySelector('.note-content')?.textContent.trim() || '';
   const isPlaceholder =
     !contentText ||
@@ -1133,10 +1975,11 @@ function ensureNoteDot(card) {
     contentText.includes('\nClick to edit note');
 
   const hasNote = frontFace.dataset.hasNote === 'true' || !isPlaceholder;
+  const keepForSync = syncState === 'syncing' || syncState === 'queued' || syncState === 'error';
   const existingDot = frontFace.querySelector('.note-dot');
 
-  if (hasNote && frontFace.dataset.hasNote !== 'false') {
-    frontFace.dataset.hasNote = 'true';
+  if ((hasNote && frontFace.dataset.hasNote !== 'false') || keepForSync) {
+    if (hasNote) frontFace.dataset.hasNote = 'true';
     if (!existingDot) {
       const dot = document.createElement('span');
       dot.className = 'note-dot';
@@ -1248,33 +2091,7 @@ function setupNoteEditor(card, date) {
   };
 
   const saveNote = (text) => {
-    noteContent.textContent = text || `${date}\nClick to edit note`;
-    const frontFace = card.querySelector('.day');
-    const existingDot = frontFace.querySelector('.note-dot');
-
-    if (text && text.trim() !== '') {
-      frontFace.dataset.hasNote = 'true';
-      if (!existingDot) {
-        const dot = document.createElement('span');
-        dot.className = 'note-dot';
-        frontFace.appendChild(dot);
-      }
-    } else {
-      delete frontFace.dataset.hasNote;
-      existingDot?.remove();
-    }
-
-    if (window.firebaseSet && window.firebaseRef && window.firebaseDB) {
-      window.firebaseSet(window.firebaseRef(window.firebaseDB, `Notes/${date}-${state.username}`), {
-        Name: state.username,
-        Date: date,
-        Content: text || '',
-        Timestamp: new Date().toISOString(),
-      }).catch((err) => {
-        console.error('Error saving note:', err);
-        alert('Error saving note: ' + err.message);
-      });
-    }
+    optimisticNotes.save(card, date, text);
   };
 
   const openIfBackground = (e) => {
@@ -1291,6 +2108,18 @@ function setupNoteEditor(card, date) {
   textarea.addEventListener('touchstart', (e) => { e.stopPropagation(); textarea.focus(); }, { passive: false });
   textarea.addEventListener('touchend', (e) => e.stopPropagation());
   textarea.addEventListener('click', (e) => { e.stopPropagation(); setTimeout(() => textarea.focus(), 10); });
+  textarea.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      saveNote(textarea.value);
+      hideEditor();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      hideEditor();
+    }
+  });
   textarea.addEventListener('paste', (e) => {
     e.stopPropagation();
     if (/iPhone|iPad|iPod/i.test(navigator.userAgent)) {
@@ -1311,68 +2140,16 @@ function setupNoteEditor(card, date) {
   bindAction(saveBtn, () => { saveNote(textarea.value); hideEditor(); });
   bindAction(cancelBtn, hideEditor);
   bindAction(deleteBtn, () => {
-    if (confirm('Are you sure you want to delete this note?')) {
-      saveNote('');
-      hideEditor();
-    }
+    optimisticNotes.removeWithUndo(card, date);
+    hideEditor();
   });
 
   noteEditor.addEventListener('click', (e) => e.stopPropagation());
   noteEditor.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
 }
 
-function fetchNote(card, date, retryCount = 0) {
-  if (!card || !card.isConnected) return;
-
-  if (card._fetchTimer) {
-    clearTimeout(card._fetchTimer);
-    card._fetchTimer = null;
-  }
-
-  const noteContent = card.querySelector('.note-content');
-  const frontFace = card.querySelector('.day');
-
-  const isFirebaseReady = Boolean(
-    window.firebaseRef && window.firebaseDB && window.firebaseGet
-  );
-
-  if (!state.username || !isFirebaseReady) {
-    noteContent.textContent = 'Loading...';
-    if (retryCount < 20) {
-      card._fetchTimer = setTimeout(() => fetchNote(card, date, retryCount + 1), 500);
-    } else {
-      noteContent.textContent = `${date}\nClick to edit note`;
-    }
-    return;
-  }
-
-  const reqId = (card._fetchReqId || 0) + 1;
-  card._fetchReqId = reqId;
-  const requestedUser = state.username;
-
-  window.firebaseGet(window.firebaseRef(window.firebaseDB, `Notes/${date}-${requestedUser}`))
-    .then((snapshot) => {
-      if (!card.isConnected || card._fetchReqId !== reqId) return;
-      const content = snapshot?.exists() ? snapshot.val()?.Content?.trim() : '';
-      if (content) {
-        noteContent.textContent = snapshot.val().Content;
-        frontFace.dataset.hasNote = 'true';
-        if (!frontFace.querySelector('.note-dot')) {
-          const dot = document.createElement('span');
-          dot.className = 'note-dot';
-          frontFace.appendChild(dot);
-        }
-      } else {
-        noteContent.textContent = `${date}\nClick to edit note`;
-        delete frontFace.dataset.hasNote;
-        frontFace.querySelector('.note-dot')?.remove();
-      }
-    })
-    .catch((err) => {
-      if (!card.isConnected || card._fetchReqId !== reqId) return;
-      console.error(`Error fetching note for ${date}:`, err);
-      noteContent.textContent = `${date}\nClick to edit note`;
-    });
+function fetchNote(card, date) {
+  optimisticNotes.hydrateAndRevalidate(card, date);
 }
 
 function refreshAllNotes() {
@@ -1558,7 +2335,14 @@ function createCalendar(targetYear, targetMonth) {
       <div class="inner-card">
         <div class="card-face day">${d}\n</div>
         <div class="card-face back">
-          <div class="note-content">Loading...</div>
+          <div class="note-sync-bar" aria-live="polite">
+            <span class="note-sync-label">
+              <span class="note-sync-dot" aria-hidden="true"></span>
+              <span class="note-sync-text"></span>
+            </span>
+            <span class="note-sync-actions"></span>
+          </div>
+          <div class="note-content">${date}\nClick to edit note</div>
           <div class="note-editor">
             <textarea placeholder="Write your note here..."></textarea>
             <div class="note-editor-buttons">
@@ -1745,6 +2529,18 @@ function fetchWeather() {
     .catch((err) => console.error('Error fetching weather:', err));
 }
 
+function hydrateWeatherCache() {
+  const cached = safeReadStorage(STORAGE_KEYS.WEATHER_CACHE, null);
+  if (
+    cached &&
+    cached.data &&
+    typeof cached.updatedAt === 'number' &&
+    Date.now() - cached.updatedAt < OPTIMISTIC_CONFIG.WEATHER_CACHE_MAX_AGE_MS
+  ) {
+    Object.assign(state.weatherData, cached.data);
+  }
+}
+
 function fetchWeatherForecast() {
   fetch(`https://api.openweathermap.org/data/2.5/forecast?lat=${CONFIG.LATITUDE}&lon=${CONFIG.LONGITUDE}&appid=${CONFIG.WEATHER_API_KEY}`)
     .then((res) => res.json())
@@ -1758,6 +2554,7 @@ function fetchWeatherForecast() {
         (forecastByDay[key] ||= []).push(item);
       });
 
+      const freshWeather = {};
       Object.keys(forecastByDay).slice(0, 6).forEach((dayKey) => {
         const items = forecastByDay[dayKey];
         const temps = items.map((i) => i.main.temp - 273.15);
@@ -1769,14 +2566,29 @@ function fetchWeatherForecast() {
         }, {});
         const mostFrequent = Object.keys(counts).reduce((a, b) => (counts[a] > counts[b] ? a : b));
 
-        state.weatherData[dayKey] = {
+        freshWeather[dayKey] = {
           minTemperature: Math.min(...temps).toFixed(1),
           maxTemperature: Math.max(...temps).toFixed(1),
           minHumidity: Math.min(...humids).toFixed(1),
           maxHumidity: Math.max(...humids).toFixed(1),
           weatherCondition: mostFrequent,
         };
+        state.weatherData[dayKey] = freshWeather[dayKey];
       });
+
+      safeWriteStorage(STORAGE_KEYS.WEATHER_CACHE, {
+        updatedAt: Date.now(),
+        data: freshWeather,
+      });
+
+      // Seamlessly refresh open tooltip if its date just received updated weather
+      if (
+        dom.tooltip?.style.display === 'block' &&
+        state.activeTooltipDate &&
+        freshWeather[state.activeTooltipDate]
+      ) {
+        showTooltip(state.activeTooltipDate);
+      }
     })
     .catch((err) => console.error('Error fetching weather forecast:', err));
 }
@@ -1944,7 +2756,7 @@ function fetchWeatherForecast() {
 
 // Dismiss mobile tooltip when tapping outside interactive elements
 document.addEventListener('touchstart', (e) => {
-  if (e.target.closest('.card, #tooltip, #header, .header-cell, .audio-dock')) return;
+  if (e.target.closest('.card, #tooltip, #header, .header-cell, .audio-dock, #toastRegion, .optimistic-toast')) return;
 
   clearWeekdayHighlight();
   document.querySelectorAll('.card-face.day.active-day, .card.active-card').forEach((el) => {
@@ -1993,6 +2805,7 @@ Object.assign(window, {
 });
 
 // Initialize Application
+hydrateWeatherCache();
 initMonthPickerControls();
 initNamePickerWheel();
 createHeaderCell(state.year, state.month, state.day);
