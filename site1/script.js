@@ -2628,9 +2628,38 @@ function fetchWeatherForecast() {
     return EMAIL_NAME_MAP[clean] || EMAIL_NAME_MAP[email] || null;
   };
 
+  const isTrustedParentMessage = (ev) => {
+    if (window.location.protocol === 'file:') {
+      return ev.source === window.parent;
+    }
+    try {
+      if ('Origin' in globalThis) {
+        let senderOrigin;
+        try {
+          senderOrigin = Origin.from(ev);
+        } catch (_) {
+          senderOrigin = Origin.from(ev.origin);
+        }
+        return senderOrigin.isSameOrigin(Origin.from(self));
+      }
+      const senderUrl = new URL(ev.origin);
+      const currentUrl = new URL(window.location.href);
+      return senderUrl.origin !== 'null' && senderUrl.origin === currentUrl.origin;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  let lastAutoScrolledName = null;
+
   const scrollToUser = (email, isManual = false) => {
     const foundName = resolveName(email);
     if (!foundName) return;
+
+    if (!isManual && lastAutoScrolledName === foundName && state.selectedStaff === foundName) {
+      return;
+    }
+    lastAutoScrolledName = foundName;
 
     state.targetName = foundName;
     state.username = foundName;
@@ -2680,6 +2709,7 @@ function fetchWeatherForecast() {
   document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', init) : init();
 
   window.addEventListener('message', (ev) => {
+    if (!isTrustedParentMessage(ev)) return;
     if (ev.data?.type === 'scrollToUser') {
       const email = resolveUserEmail(ev) || ev.data.userEmail;
       if (email) scrollToUser(email, false);

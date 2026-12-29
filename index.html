@@ -6,21 +6,24 @@
     <link id="favicon" rel="icon" href="favicon1.ico" type="image/x-icon">
     <title>Last Updated: 2026-12-29</title>
     <style>
-        html {
+        html, body {
               font-size: 62.5%; /* 1rem = 10px */
               margin: 0;
               padding: 0;
               overflow: hidden !important;  /* Disable scrolling */
               height: 100%;      /* Ensure body takes full height */
               width: 100%;       /* Ensure body takes full width */
+              background-color: #87b5d8;
               -webkit-overflow-scrolling: none; /* For iOS */
               overscroll-behavior: none; /* Prevents pull-to-refresh and bounce effects */
               touch-action: none;
              }
         iframe {
+            display: block;
             width: 100%;
             height: 100vh;
             border: none;
+            background-color: transparent;
         }
         #switchWebsite,
         #logout-btn,
@@ -433,6 +436,14 @@ function escapeHtml(str) {
   );
 }
 
+let hasInitializedSession = false;
+
+function getSafePostMessageOrigin() {
+  return window.location.origin && window.location.origin !== "null"
+    ? window.location.origin
+    : "*";
+}
+
         // inside your module after successful login:
 onAuthStateChanged(auth, async (user) => {
   if (!user) {
@@ -445,7 +456,7 @@ onAuthStateChanged(auth, async (user) => {
     const snap = await get(ref(database, `users/${user.uid}`));
     if (snap.exists()) {
       const data = snap.val();
-      if (data.approved === false) {
+      if (data.approved === false || data.approved === "denied" || data.status === "denied") {
         await signOut(auth);
         window.location.href = "login.html";
         return;
@@ -454,23 +465,30 @@ onAuthStateChanged(auth, async (user) => {
   } catch (err) {
     console.warn("Approval check error:", err);
   }
-  
+
   //  store globally
   window.currentUserEmail = user.email;
   resetTimer();
+
+  if (hasInitializedSession) {
+    return;
+  }
+  hasInitializedSession = true;
   initAdminReviewSystem(user.email);
 
   const iframe = document.getElementById('website-frame');
-  iframe.src = `site1/index.html?userEmail=${encodeURIComponent(user.email)}`;
+  const targetOrigin = getSafePostMessageOrigin();
 
   // When iframe loads, tell it to try scrolling (useful on first login)
   iframe.addEventListener('load', () => {
     try {
-      iframe.contentWindow.postMessage({ type: 'scrollToUser', userEmail: window.currentUserEmail }, '*');
+      iframe.contentWindow.postMessage({ type: 'scrollToUser', userEmail: window.currentUserEmail }, targetOrigin);
     } catch (e) {
       console.warn('postMessage failed', e);
     }
   }, { once: true });
+
+  iframe.src = `site1/index.html?userEmail=${encodeURIComponent(user.email)}`;
 });
 
         
@@ -492,6 +510,7 @@ window.logout = function() {
           <path d="M12 16v2" stroke="#007BFF" stroke-width="1" stroke-linecap="round" />
         `;
     
+            try { sessionStorage.removeItem("currentUserEmail"); } catch (_) {}
             signOut(auth).then(() => {
             //alert("Logged out successfully!");
             window.location.href = "login.html"; // Redirect to login page
@@ -582,7 +601,7 @@ function initializeInactivityTimer() {
     </script>
 </head>
 <body>
-    <iframe id="website-frame" src="site1/index.html"></iframe>
+    <iframe id="website-frame"></iframe>
     <button id="admin-review-btn" title="Pending Registrations">
         <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true">
             <path d="M12 22c1.1 0 2-.9 2-2h-4c0 1.1.9 2 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2zm-2 1H8v-6c0-2.48 1.51-4.5 4-4.5s4 2.02 4 4.5v6z"/>
@@ -637,20 +656,23 @@ function switchWebsite() {
     src += (src.includes('?') ? '&' : '?') + 'userEmail=' + encodeURIComponent(window.currentUserEmail);
   }
 
-  // set src (this will reload the iframe)
-  frame.src = src;
-  favicon.href = sites[currentSiteIndex].favicon;
-
   // After it loads, ask it to scroll (postMessage)
+  const targetOrigin = window.location.origin && window.location.origin !== 'null'
+    ? window.location.origin
+    : '*';
   const onLoad = () => {
     try {
-      frame.contentWindow.postMessage({ type: 'scrollToUser', userEmail: window.currentUserEmail }, '*');
+      frame.contentWindow.postMessage({ type: 'scrollToUser', userEmail: window.currentUserEmail }, targetOrigin);
     } catch (e) {
       console.warn('postMessage to iframe failed', e);
     }
     frame.removeEventListener('load', onLoad);
   };
   frame.addEventListener('load', onLoad);
+
+  // set src (this will reload the iframe)
+  frame.src = src;
+  favicon.href = sites[currentSiteIndex].favicon;
 }
 
 ['admin-review-btn', 'switchWebsite', 'logout-btn'].forEach((id) => {

@@ -29,7 +29,7 @@ body {
   width:100vw;
   margin: 0;
   overflow: hidden !important;
-  background-image: var(--bg-image);
+  background-color: #87b5d8; background-image: var(--bg-image);
   background-size: cover; 
   background-position: center center;
   background-repeat: no-repeat; 
@@ -1521,7 +1521,7 @@ body {
     width:100vw;
     height:100vh;
     overflow:hidden;
-    background-image: var(--bg-image);
+    background-color: #87b5d8; background-image: var(--bg-image);
     background-size:cover;
     background-position: center;
     display:flex;
